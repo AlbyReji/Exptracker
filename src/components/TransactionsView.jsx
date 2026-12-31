@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, Pencil, Plus, Receipt, Repeat, Search, Trash2, X } from 'lucide-react';
 import { BreakdownDoughnutChart } from './Charts';
 import DatePicker from './DatePicker';
+import Modal from './Modal';
 import MonthPicker from './MonthPicker';
 import {
   EXPENSE_CATEGORIES,
@@ -10,6 +11,7 @@ import {
   currentMonthISO,
   exportTransactionsToCsv,
   formatCurrency,
+  pluralize,
   todayISO,
 } from '../utils/format';
 
@@ -29,6 +31,8 @@ export default function TransactionsView({
   transactions,
   currency,
   busy,
+  autoOpenAdd = false,
+  onAutoOpenHandled,
   onAddTransaction,
   onUpdateTransaction,
   onDeleteTransaction,
@@ -36,6 +40,15 @@ export default function TransactionsView({
   const [form, setForm] = useState(EMPTY_TX);
   const [editingId, setEditingId] = useState(null);
   const [modalOpen, setModalOpen] = useState(false);
+
+  useEffect(() => {
+    if (autoOpenAdd) {
+      setEditingId(null);
+      setForm({ ...EMPTY_TX, date: todayISO() });
+      setModalOpen(true);
+      onAutoOpenHandled?.();
+    }
+  }, [autoOpenAdd, onAutoOpenHandled]);
 
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL'); // ALL | Income | Expense
@@ -257,7 +270,7 @@ export default function TransactionsView({
                 +{formatCurrency(kpis.income, currency)}
               </div>
               <div className="muted" style={{ fontSize: '0.78rem' }}>
-                {counts.inc} deposit{counts.inc === 1 ? '' : 's'}
+                {pluralize(counts.inc, 'deposit')}
               </div>
             </div>
             <svg width="72" height="24" viewBox="0 0 72 24" aria-hidden="true">
@@ -283,7 +296,7 @@ export default function TransactionsView({
                 −{formatCurrency(kpis.expense, currency)}
               </div>
               <div className="muted" style={{ fontSize: '0.78rem' }}>
-                {counts.exp} transaction{counts.exp === 1 ? '' : 's'}
+                {pluralize(counts.exp, 'transaction')}
               </div>
             </div>
             <svg width="72" height="24" viewBox="0 0 72 24" aria-hidden="true">
@@ -303,7 +316,13 @@ export default function TransactionsView({
           <div className="kpi-top">
             <span className="kpi-label">Net Cash Flow / Savings</span>
           </div>
-          <div className="kpi-value" style={{ color: kpis.net >= 0 ? 'var(--sky)' : 'var(--danger)' }}>
+          <div
+            className="kpi-value"
+            style={{
+              color:
+                kpis.net > 0 ? 'var(--sky)' : kpis.net < 0 ? 'var(--danger)' : 'var(--text)',
+            }}
+          >
             {formatCurrency(kpis.net, currency)}
           </div>
           <div className="kpi-progress-foot">
@@ -314,7 +333,8 @@ export default function TransactionsView({
               />
             </div>
             <span className="muted" style={{ fontSize: '0.76rem' }}>
-              Savings Rate: {kpis.savingsRate}% · {kpis.net >= 0 ? 'Positive balance' : 'Deficit'}
+              Savings Rate: {kpis.savingsRate}% ·{' '}
+              {kpis.net > 0 ? 'Positive balance' : kpis.net < 0 ? 'Deficit' : 'Neutral'}
             </span>
           </div>
         </div>
@@ -629,116 +649,117 @@ export default function TransactionsView({
         </aside>
       </div>
 
-      {modalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="tx-modal-title">
-          <div className="modal-card">
-            <div className="modal-header">
-              <div className="modal-title-group">
-                <Receipt size={20} className="text-indigo" />
-                <h2 id="tx-modal-title">
-                  {editingId ? 'Edit Transaction' : 'Add Transaction'}
-                </h2>
-              </div>
-              <button type="button" className="btn-icon" onClick={closeModal} aria-label="Close">
-                <X size={18} />
-              </button>
-            </div>
-
-            <form className="modal-body" onSubmit={handleSubmit}>
-              <div className="form-grid">
-                <label>
-                  <span>Type *</span>
-                  <select value={form.type} onChange={(e) => handleTypeChange(e.target.value)}>
-                    <option value="Expense">Expense</option>
-                    <option value="Income">Income</option>
-                  </select>
-                </label>
-
-                <label>
-                  <span>Date *</span>
-                  <DatePicker
-                    value={form.date}
-                    onChange={(val) => setForm({ ...form, date: val })}
-                    ariaLabel="Transaction Date"
-                  />
-                </label>
-
-                <label>
-                  <span>Category</span>
-                  <select
-                    value={form.category}
-                    onChange={(e) => setForm({ ...form, category: e.target.value })}
-                  >
-                    {formCategories.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {cat}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  <span>Amount *</span>
-                  <input
-                    type="number"
-                    required
-                    min="0.01"
-                    step="0.01"
-                    placeholder="0.00"
-                    value={form.amount}
-                    onChange={(e) => setForm({ ...form, amount: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Description</span>
-                  <input
-                    type="text"
-                    placeholder="e.g., Monthly Salary, Groceries"
-                    value={form.description}
-                    onChange={(e) => setForm({ ...form, description: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Payment Mode</span>
-                  <select
-                    value={form.paymentMode}
-                    onChange={(e) => setForm({ ...form, paymentMode: e.target.value })}
-                  >
-                    {PAYMENT_MODES.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <label className="switch-row">
-                <input
-                  type="checkbox"
-                  checked={form.isRecurring}
-                  onChange={(e) => setForm({ ...form, isRecurring: e.target.checked })}
-                />
-                <span className="switch-track" aria-hidden="true" />
-                <span className="switch-label">
-                  Recurring monthly (Salary, Rent, Internet, Subscriptions)
-                </span>
-              </label>
-
-              <div className="form-actions">
-                <button type="button" className="btn-secondary" onClick={closeModal}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  {editingId ? 'Save Changes' : 'Add Transaction'}
-                </button>
-              </div>
-            </form>
+      <Modal
+        isOpen={modalOpen}
+        onClose={closeModal}
+        labelledBy="tx-modal-title"
+        busy={busy}
+      >
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <Receipt size={20} className="text-indigo" />
+            <h2 id="tx-modal-title">
+              {editingId ? 'Edit Transaction' : 'Add Transaction'}
+            </h2>
           </div>
+          <button type="button" className="btn-icon" onClick={closeModal} aria-label="Close">
+            <X size={18} />
+          </button>
         </div>
-      )}
+
+        <form className="modal-body" onSubmit={handleSubmit}>
+          <div className="form-grid">
+            <label>
+              <span>Type *</span>
+              <select value={form.type} onChange={(e) => handleTypeChange(e.target.value)}>
+                <option value="Expense">Expense</option>
+                <option value="Income">Income</option>
+              </select>
+            </label>
+
+            <label>
+              <span>Date *</span>
+              <DatePicker
+                value={form.date}
+                onChange={(val) => setForm({ ...form, date: val })}
+                ariaLabel="Transaction Date"
+              />
+            </label>
+
+            <label>
+              <span>Category</span>
+              <select
+                value={form.category}
+                onChange={(e) => setForm({ ...form, category: e.target.value })}
+              >
+                {formCategories.map((cat) => (
+                  <option key={cat} value={cat}>
+                    {cat}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label>
+              <span>Amount *</span>
+              <input
+                type="number"
+                required
+                min="0.01"
+                step="0.01"
+                placeholder="0.00"
+                value={form.amount}
+                onChange={(e) => setForm({ ...form, amount: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Description</span>
+              <input
+                type="text"
+                placeholder="e.g., Monthly Salary, Groceries"
+                value={form.description}
+                onChange={(e) => setForm({ ...form, description: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Payment Mode</span>
+              <select
+                value={form.paymentMode}
+                onChange={(e) => setForm({ ...form, paymentMode: e.target.value })}
+              >
+                {PAYMENT_MODES.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <label className="switch-row">
+            <input
+              type="checkbox"
+              checked={form.isRecurring}
+              onChange={(e) => setForm({ ...form, isRecurring: e.target.checked })}
+            />
+            <span className="switch-track" aria-hidden="true" />
+            <span className="switch-label">
+              Recurring monthly (Salary, Rent, Internet, Subscriptions)
+            </span>
+          </label>
+
+          <div className="form-actions">
+            <button type="button" className="btn-secondary" onClick={closeModal}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary" disabled={busy}>
+              {editingId ? 'Save Changes' : 'Add Transaction'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

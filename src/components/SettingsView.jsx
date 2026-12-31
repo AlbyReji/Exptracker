@@ -4,9 +4,11 @@ import {
   Cloud,
   CloudOff,
   Copy,
+  KeyRound,
   Moon,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Sun,
   UploadCloud,
 } from 'lucide-react';
@@ -19,6 +21,7 @@ export default function SettingsView({
   currency,
   onChangeCurrency,
   scriptUrl,
+  apiToken,
   sheetName,
   onConnectSheet,
   onDisconnectSheet,
@@ -29,6 +32,7 @@ export default function SettingsView({
   busy,
 }) {
   const [urlInput, setUrlInput] = useState(scriptUrl || '');
+  const [tokenInput, setTokenInput] = useState(apiToken || '');
   const [copied, setCopied] = useState(false);
   const [feedback, setFeedback] = useState(null);
 
@@ -52,9 +56,16 @@ export default function SettingsView({
       setFeedback({ type: 'error', text: 'Please paste your Google Apps Script Web App URL.' });
       return;
     }
+    if (tokenInput.trim().length < 16) {
+      setFeedback({
+        type: 'error',
+        text: 'Please enter your API Secret Token (minimum 16 characters, matching API_TOKEN in Apps Script Properties).',
+      });
+      return;
+    }
     try {
-      const name = await onConnectSheet(urlInput.trim());
-      setFeedback({ type: 'success', text: `Connected to "${name}"!` });
+      const name = await onConnectSheet(urlInput.trim(), tokenInput.trim());
+      setFeedback({ type: 'success', text: `Authenticated & connected to "${name}"!` });
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     }
@@ -98,7 +109,9 @@ export default function SettingsView({
             <div className="setting-row">
               <div>
                 <div className="cell-title">Display Currency</div>
-                <div className="cell-sub">Applied across all KPIs, charts, and tables</div>
+                <div className="cell-sub">
+                  Changes symbol &amp; number formatting only (no exchange-rate conversion)
+                </div>
               </div>
               <select
                 className="currency-select"
@@ -157,7 +170,7 @@ export default function SettingsView({
               <CloudOff size={20} className="muted" />
             )}
             <div>
-              <h3>Google Sheets Sync</h3>
+              <h3>Google Sheets Sync (Authenticated)</h3>
               <p className="muted">
                 {scriptUrl
                   ? `Connected to ${sheetName || 'Google Sheet'}`
@@ -165,6 +178,9 @@ export default function SettingsView({
               </p>
             </div>
           </div>
+          <span className="kpi-pill up">
+            <ShieldCheck size={13} /> Token Auth Required
+          </span>
         </div>
 
         <form onSubmit={handleConnect} className="gs-form" style={{ marginBottom: '1rem' }}>
@@ -176,6 +192,20 @@ export default function SettingsView({
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
             />
+          </label>
+
+          <label>
+            <span>API Secret Token (stored in session only)</span>
+            <div className="field-box">
+              <KeyRound size={15} className="field-icon" />
+              <input
+                type="password"
+                autoComplete="off"
+                placeholder="Enter your 16+ character API_TOKEN from Apps Script Properties"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+              />
+            </div>
           </label>
 
           <div className="gs-actions">
@@ -207,6 +237,7 @@ export default function SettingsView({
                   onClick={() => {
                     onDisconnectSheet();
                     setUrlInput('');
+                    setTokenInput('');
                     setFeedback({ type: 'success', text: 'Disconnected. Switched to Local Mode.' });
                   }}
                   disabled={busy}
@@ -229,7 +260,7 @@ export default function SettingsView({
 
         <div className="setup-steps">
           <div className="setup-steps-header">
-            <h3>2-Minute Google Sheet Setup</h3>
+            <h3>Secure Google Sheet Setup</h3>
             <button type="button" className="btn-secondary btn-sm" onClick={handleCopyScript}>
               {copied ? <Check size={14} /> : <Copy size={14} />}
               {copied ? 'Copied Code.gs!' : 'Copy Apps Script (Code.gs)'}
@@ -248,16 +279,17 @@ export default function SettingsView({
               <code>Code.gs</code>, and save.
             </li>
             <li>
-              Click <strong>Deploy → New deployment</strong>, choose type <strong>Web app</strong>.
+              Open <strong>Project Settings → Script Properties</strong> and add property{' '}
+              <code>API_TOKEN</code> with a strong random secret (at least 16 characters). All
+              unauthenticated requests and <code>GET</code> calls are rejected by the script.
             </li>
             <li>
-              Set <em>Execute as</em>: <strong>Me</strong> and <em>Who has access</em>:{' '}
-              <strong>Anyone</strong>, then click <strong>Deploy</strong> and authorize.
+              Click <strong>Deploy → New deployment</strong>, choose type <strong>Web app</strong>,
+              set <em>Execute as</em>: <strong>Me</strong>, and deploy.
             </li>
             <li>
-              Copy the <strong>Web app URL</strong> and paste it above. Tabs{' '}
-              <code>Transactions</code>, <code>EMIs</code>, and <code>Debts</code> are created
-              automatically!
+              Paste the <strong>Web app URL</strong> and your <code>API_TOKEN</code> above. The
+              token is sent only in HTTPS <code>POST</code> bodies and kept in session storage.
             </li>
           </ol>
         </div>

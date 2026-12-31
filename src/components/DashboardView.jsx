@@ -2,17 +2,27 @@ import { useMemo, useState } from 'react';
 import { ArrowRight, CheckCircle2, CreditCard, Receipt } from 'lucide-react';
 import { BreakdownDoughnutChart, CashFlowTrendChart } from './Charts';
 import SummaryCards from './SummaryCards';
-import { currentMonthISO, formatCurrency, todayISO } from '../utils/format';
+import {
+  currentMonthISO,
+  formatCurrency,
+  getNextDueInfo,
+  isEmiDueInMonth,
+  pluralize,
+  todayISO,
+} from '../utils/format';
 
-function getDueBadge(emi, currentMonth, todayDay) {
+function getDueBadge(emi, currentMonth, now) {
   if (emi.lastPaidMonth === currentMonth) {
     return { text: 'Paid this month', cls: 'done' };
   }
-  const diff = emi.dueDay - todayDay;
-  if (diff === 0) return { text: 'Due today', cls: 'urgent' };
-  if (diff < 0) return { text: `Overdue ${Math.abs(diff)}d`, cls: 'urgent' };
-  if (diff <= 5) return { text: `Due in ${diff}d`, cls: 'pending' };
-  return { text: `Due day ${emi.dueDay}`, cls: 'neutral' };
+  const dueInThisMonth = isEmiDueInMonth(emi, now.getFullYear(), now.getMonth());
+  const nextDue = getNextDueInfo(emi.dueDay, emi.startDate, emi.lastPaidMonth, now);
+  if (!dueInThisMonth) {
+    return { text: `Starts ${nextDue.shortLabel}`, cls: 'neutral' };
+  }
+  if (nextDue.diffDays === 0) return { text: 'Due today', cls: 'urgent' };
+  if (nextDue.diffDays <= 5) return { text: nextDue.badge, cls: 'pending' };
+  return { text: `Due ${nextDue.shortLabel}`, cls: 'neutral' };
 }
 
 export default function DashboardView({
@@ -22,25 +32,21 @@ export default function DashboardView({
   currency,
   busy,
   selectedMonth,
-  searchQuery,
+  onClearMonthFilter,
   onNavigate,
+  onOpenAddTransaction,
   onMarkEmiPaid,
 }) {
   const [doughnutMode, setDoughnutMode] = useState('SPENDING'); // SPENDING | DEBT
-  const currentMonth = currentMonthISO();
-  const todayDay = new Date().getDate();
+  const now = new Date();
+  const currentMonth = currentMonthISO(now);
 
   const scopedTransactions = useMemo(() => {
-    const q = (searchQuery || '').trim().toLowerCase();
     return transactions.filter((t) => {
       if (selectedMonth && !(t.date || '').startsWith(selectedMonth)) return false;
-      if (q) {
-        const hay = `${t.description} ${t.category} ${t.paymentMode}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
       return true;
     });
-  }, [transactions, selectedMonth, searchQuery]);
+  }, [transactions, selectedMonth]);
 
   const spendingBreakdown = useMemo(() => {
     const map = {};
@@ -61,10 +67,16 @@ export default function DashboardView({
         map[d.type] = (map[d.type] || 0) + d.outstandingBalance;
       }
     }
+    for (const e of emis) {
+      const rem = e.monthlyEmi * e.remainingTenure;
+      if (rem > 0) {
+        map[e.category] = (map[e.category] || 0) + rem;
+      }
+    }
     const entries = Object.entries(map).sort((a, b) => b[1] - a[1]);
     const total = entries.reduce((s, [, v]) => s + v, 0);
     return { entries, total };
-  }, [debts]);
+  }, [debts, emis]);
 
   const activeEmis = emis.filter((e) => e.remainingTenure > 0);
   const upcomingEmis = [...activeEmis]
@@ -72,7 +84,10 @@ export default function DashboardView({
       const aPaid = a.lastPaidMonth === currentMonth ? 1 : 0;
       const bPaid = b.lastPaidMonth === currentMonth ? 1 : 0;
       if (aPaid !== bPaid) return aPaid - bPaid;
-      return a.dueDay - b.dueDay;
+      return (
+        getNextDueInfo(a.dueDay, a.startDate, a.lastPaidMonth, now).diffDays -
+        getNextDueInfo(b.dueDay, b.startDate, b.lastPaidMonth, now).diffDays
+      );
     })
     .slice(0, 4);
 
@@ -84,6 +99,8 @@ export default function DashboardView({
   const recentTransactions = [...scopedTransactions]
     .sort((a, b) => (b.date || '').localeCompare(a.date || ''))
     .slice(0, 6);
+
+  const isFilteredEmpty = Boolean(selectedMonth) && transactions.length > 0 && recentTransactions.length === 0;
 
   return (
     <div className="view-stack">
@@ -112,7 +129,7 @@ export default function DashboardView({
               </span>
             </div>
           </div>
-          <CashFlowTrendChart transactions={transactions} emis={emis} currency={currency} />
+          <CashFlowTrendChart transactions={transactions} currency={currency} />
         </section>
 
         <section className="panel">
@@ -120,7 +137,9 @@ export default function DashboardView({
             <div>
               <h3>{doughnutMode === 'SPENDING' ? 'Spending by Category' : 'Debt Breakdown'}</h3>
               <p className="muted">
-                {doughnutMode === 'SPENDING' ? 'Expense distribution' : 'Outstanding by type'}
+                {doughnutMode === 'SPENDING'
+                  ? 'Expense distribution'
+                  : 'Outstanding debts & EMIs by type'}
               </p>
             </div>
             <div className="segmented-control" aria-label="Chart breakdown mode">
@@ -155,7 +174,7 @@ export default function DashboardView({
               total={debtBreakdown.total}
               centerLabel="Total Debt"
               currency={currency}
-              emptyText="No outstanding debts."
+              emptyText="No outstanding debts or EMIs."
             />
           )}
         </section>
@@ -176,14 +195,26 @@ export default function DashboardView({
             </button>
           </div>
 
-          {recentTransactions.length === 0 ? (
+          {isFilteredEmpty ? (
+            <div className="empty-state">
+              <Receipt size={24} className="muted" />
+              <p>No transactions for the selected period.</p>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={onClearMonthFilter}
+              >
+                Show All Months
+              </button>
+            </div>
+          ) : recentTransactions.length === 0 ? (
             <div className="empty-state">
               <Receipt size={24} className="muted" />
               <p>No transactions recorded yet.</p>
               <button
                 type="button"
                 className="btn-secondary btn-sm"
-                onClick={() => onNavigate('transactions')}
+                onClick={onOpenAddTransaction}
               >
                 Add Transaction
               </button>
@@ -245,7 +276,12 @@ export default function DashboardView({
                   d.originalAmount > 0
                     ? Math.min(
                         100,
-                        Math.round(((d.originalAmount - d.outstandingBalance) / d.originalAmount) * 100)
+                        Math.max(
+                          0,
+                          Math.round(
+                            ((d.originalAmount - d.outstandingBalance) / d.originalAmount) * 100
+                          )
+                        )
                       )
                     : 0;
                 return (
@@ -278,7 +314,7 @@ export default function DashboardView({
           ) : (
             <div className="dashboard-list">
               {upcomingEmis.map((emi) => {
-                const badge = getDueBadge(emi, currentMonth, todayDay);
+                const badge = getDueBadge(emi, currentMonth, now);
                 const paidThisMonth = emi.lastPaidMonth === currentMonth;
                 return (
                   <div key={emi.id} className="dashboard-list-row">
@@ -288,7 +324,8 @@ export default function DashboardView({
                         <span className={`status-badge ${badge.cls}`}>{badge.text}</span>
                       </div>
                       <div className="cell-sub">
-                        {emi.remainingTenure} mo left · {emi.lender || emi.category}
+                        {pluralize(emi.remainingTenure, 'month')} left ·{' '}
+                        {emi.lender || emi.category}
                       </div>
                     </div>
                     <div className="upcoming-right">
