@@ -23,11 +23,22 @@ function getRecentMonths(count = 6) {
   return months;
 }
 
-export function CashFlowTrendChart({ transactions, emis, currency }) {
+function getNiceCeiling(rawMax) {
+  if (rawMax <= 0) return 4;
+  const magnitude = Math.pow(10, Math.floor(Math.log10(rawMax)));
+  const normalized = rawMax / magnitude;
+  let step;
+  if (normalized <= 1) step = 1;
+  else if (normalized <= 2) step = 2;
+  else if (normalized <= 4) step = 4;
+  else if (normalized <= 5) step = 5;
+  else if (normalized <= 8) step = 8;
+  else step = 10;
+  return Math.max(4, step * magnitude);
+}
+
+export function CashFlowTrendChart({ transactions, currency }) {
   const months = getRecentMonths(6);
-  const activeEmiMonthly = emis
-    .filter((e) => e.remainingTenure > 0)
-    .reduce((s, e) => s + e.monthlyEmi, 0);
 
   const series = months.map((m) => {
     const monthTx = transactions.filter((t) => (t.date || '').startsWith(m.key));
@@ -40,22 +51,27 @@ export function CashFlowTrendChart({ transactions, emis, currency }) {
     return { ...m, income, expense };
   });
 
-  const maxVal = Math.max(
-    1,
-    ...series.map((s) => Math.max(s.income, s.expense)),
-    activeEmiMonthly
-  );
+  const rawMax = Math.max(0, ...series.map((s) => Math.max(s.income, s.expense)));
 
+  if (rawMax === 0) {
+    return (
+      <div className="empty-state" style={{ padding: '2.5rem 1rem' }}>
+        <p>No cash flow data recorded for the last 6 months.</p>
+      </div>
+    );
+  }
+
+  const maxVal = getNiceCeiling(rawMax);
   const chartHeight = 175;
   const groupWidth = 74;
   const barWidth = 22;
   const barGap = 6;
-  const startX = 48;
+  const startX = 52;
   const svgWidth = startX + series.length * groupWidth + 16;
 
   const formatAxis = (val) => {
-    if (val >= 100000) return `${(val / 100000).toFixed(1)}L`;
-    if (val >= 1000) return `${Math.round(val / 1000)}k`;
+    if (val >= 100000) return `${(val / 100000).toFixed(1).replace(/\.0$/, '')}L`;
+    if (val >= 1000) return `${(val / 1000).toFixed(1).replace(/\.0$/, '')}k`;
     return `${Math.round(val)}`;
   };
 
@@ -72,7 +88,7 @@ export function CashFlowTrendChart({ transactions, emis, currency }) {
           return (
             <g key={ratio}>
               <line
-                x1="40"
+                x1="44"
                 x2={svgWidth - 8}
                 y1={y}
                 y2={y}
@@ -80,7 +96,7 @@ export function CashFlowTrendChart({ transactions, emis, currency }) {
                 strokeOpacity="0.08"
                 strokeDasharray={ratio === 0 ? undefined : '4 4'}
               />
-              <text x="34" y={y + 4} textAnchor="end" className="chart-tick-label">
+              <text x="38" y={y + 4} textAnchor="end" className="chart-tick-label">
                 {formatAxis(maxVal * ratio)}
               </text>
             </g>

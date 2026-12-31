@@ -1,10 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  BarChart3,
   Building2,
   Calendar,
   CalendarClock,
   CheckCircle2,
   CreditCard,
+  FastForward,
   Landmark,
   Pencil,
   Plus,
@@ -17,7 +20,19 @@ import {
 } from 'lucide-react';
 import { BreakdownDoughnutChart } from './Charts';
 import DatePicker from './DatePicker';
-import { CURRENCIES, DEBT_TYPES, currentMonthISO, formatCurrency, todayISO } from '../utils/format';
+import EmiDetailModal from './EmiDetailModal';
+import Modal from './Modal';
+import { getOverdueEmis, getProjectedCompletionDate } from '../utils/emiMath';
+import {
+  CURRENCIES,
+  DEBT_TYPES,
+  currentMonthISO,
+  formatCurrency,
+  getNextDueInfo,
+  isEmiDueInMonth,
+  pluralize,
+  todayISO,
+} from '../utils/format';
 
 const EMPTY_EMI = {
   name: '',
@@ -49,27 +64,6 @@ function ordinalDay(d) {
   }
 }
 
-function getNextDueInfo(dueDay) {
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const day = Math.min(31, Math.max(1, parseInt(dueDay, 10) || 5));
-
-  let candidate = new Date(today.getFullYear(), today.getMonth(), day);
-  if (candidate < today) {
-    candidate = new Date(today.getFullYear(), today.getMonth() + 1, day);
-  }
-  const diffDays = Math.round((candidate - today) / (1000 * 60 * 60 * 24));
-  const label = candidate.toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-  const shortLabel = candidate.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
-  const badge =
-    diffDays === 0 ? 'Due Today' : diffDays === 1 ? 'Due in 1 Day' : `Due in ${diffDays} Days`;
-  return { label, shortLabel, badge, diffDays };
-}
-
 function getProjectedTimeline(startDate, totalTenure) {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startDate || '');
   const start = match
@@ -83,23 +77,29 @@ function getProjectedTimeline(startDate, totalTenure) {
 
 export default function EmiView({
   emis,
+  transactions = [],
   currency,
   busy,
   onAddEmi,
   onUpdateEmi,
   onDeleteEmi,
   onMarkEmiPaid,
+  onRequestAdvancePay,
+  onPrepayEmi,
 }) {
   const [form, setForm] = useState(EMPTY_EMI);
+  const [tenureNote, setTenureNote] = useState('');
   const [editingId, setEditingId] = useState(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [detailEmiId, setDetailEmiId] = useState(null);
 
   const [statusFilter, setStatusFilter] = useState('ACTIVE'); // ACTIVE | COMPLETED | ALL
   const [search, setSearch] = useState('');
   const [lenderFilter, setLenderFilter] = useState('ALL');
   const [sortBy, setSortBy] = useState('DUE_DATE'); // DUE_DATE | AMOUNT | REMAINING
 
-  const currentMonth = currentMonthISO();
+  const now = new Date();
+  const currentMonth = currentMonthISO(now);
   const currencySymbol = (CURRENCIES.find((c) => c.code === currency) || CURRENCIES[0]).symbol;
 
   const activeEmis = useMemo(() => emis.filter((e) => e.remainingTenure > 0), [emis]);
@@ -118,17 +118,38 @@ export default function EmiView({
     const repaidPct =
       totalPrincipal > 0 ? Math.round((paidPrincipal / totalPrincipal) * 1000) / 10 : 0;
 
-    const unpaidThisMonth = activeEmis.filter((e) => e.lastPaidMonth !== currentMonth);
+    // Only count EMIs that are actually due in the current month (respecting startDate) and not yet paid
+    const unpaidThisMonth = activeEmis.filter(
+      (e) =>
+        isEmiDueInMonth(e, now.getFullYear(), now.getMonth()) &&
+        e.lastPaidMonth !== currentMonth
+    );
+
     const nextEmi =
-      [...unpaidThisMonth].sort(
-        (a, b) => getNextDueInfo(a.dueDay).diffDays - getNextDueInfo(b.dueDay).diffDays
-      )[0] ||
       [...activeEmis].sort(
-        (a, b) => getNextDueInfo(a.dueDay).diffDays - getNextDueInfo(b.dueDay).diffDays
-      )[0] ||
-      null;
+        (a, b) =>
+          getNextDueInfo(a.dueDay, a.startDate, a.lastPaidMonth, now).diffDays -
+          getNextDueInfo(b.dueDay, b.startDate, b.lastPaidMonth, now).diffDays
+      )[0] || null;
 
     const dueThisMonthAmt = unpaidThisMonth.reduce((s, e) => s + e.monthlyEmi, 0);
+
+    // EMI-to-Income Ratio (uses current month income, falling back to average monthly income)
+    const monthIncome = transactions
+      .filter((t) => t.type === 'Income' && (t.date || '').startsWith(currentMonth))
+      .reduce((s, t) => s + (Number(t.amount) || 0), 0);
+    let refIncome = monthIncome;
+    if (refIncome <= 0) {
+      const allIncomeTx = transactions.filter((t) => t.type === 'Income');
+      if (allIncomeTx.length > 0) {
+        const distinctMonths = new Set(allIncomeTx.map((t) => (t.date || '').slice(0, 7))).size || 1;
+        refIncome = allIncomeTx.reduce((s, t) => s + (Number(t.amount) || 0), 0) / distinctMonths;
+      }
+    }
+    const emiToIncomePct =
+      refIncome > 0 ? Math.round((monthlyCommitment / refIncome) * 1000) / 10 : null;
+
+    const overdueList = getOverdueEmis(activeEmis, now);
 
     return {
       monthlyCommitment,
@@ -138,8 +159,20 @@ export default function EmiView({
       nextEmi,
       dueThisMonthAmt,
       unpaidCount: unpaidThisMonth.length,
+      emiToIncomePct,
+      overdueList,
     };
-  }, [activeEmis, currentMonth]);
+  }, [activeEmis, currentMonth, now, transactions]);
+
+  const overdueById = useMemo(
+    () => new Map(kpis.overdueList.map((o) => [o.id, o.overdueDays])),
+    [kpis.overdueList]
+  );
+
+  const detailEmi = useMemo(
+    () => emis.find((e) => e.id === detailEmiId) || null,
+    [emis, detailEmiId]
+  );
 
   const filteredEmis = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -159,9 +192,12 @@ export default function EmiView({
         if (sortBy === 'REMAINING') {
           return b.monthlyEmi * b.remainingTenure - a.monthlyEmi * a.remainingTenure;
         }
-        return a.dueDay - b.dueDay;
+        return (
+          getNextDueInfo(a.dueDay, a.startDate, a.lastPaidMonth, now).diffDays -
+          getNextDueInfo(b.dueDay, b.startDate, b.lastPaidMonth, now).diffDays
+        );
       });
-  }, [emis, statusFilter, lenderFilter, search, sortBy]);
+  }, [emis, statusFilter, lenderFilter, search, sortBy, now]);
 
   const categoryBreakdown = useMemo(() => {
     const map = {};
@@ -174,14 +210,17 @@ export default function EmiView({
     return { entries, total };
   }, [activeEmis]);
 
-  // Mini repayment calendar for current month
+  // Mini repayment calendar for current month — only highlights due days on or after startDate
   const calendarDays = useMemo(() => {
-    const now = new Date();
     const year = now.getFullYear();
     const month = now.getMonth();
     const firstDay = new Date(year, month, 1).getDay();
     const daysInMonth = new Date(year, month + 1, 0).getDate();
-    const dueDaysSet = new Set(activeEmis.map((e) => e.dueDay));
+    const dueDaysSet = new Set(
+      activeEmis
+        .filter((e) => isEmiDueInMonth(e, year, month))
+        .map((e) => Math.min(daysInMonth, e.dueDay))
+    );
 
     const cells = [];
     for (let i = 0; i < firstDay; i++) cells.push(null);
@@ -192,7 +231,7 @@ export default function EmiView({
       title: now.toLocaleDateString('en-US', { month: 'long', year: 'numeric' }),
       cells,
     };
-  }, [activeEmis]);
+  }, [activeEmis, now]);
 
   const preview = useMemo(() => {
     const monthly = Math.max(0, Number(form.monthlyEmi) || 0);
@@ -202,7 +241,7 @@ export default function EmiView({
     const totalLoan = Number(form.totalLoanAmount) || monthly * total;
     const remainingAmt = monthly * remaining;
     const paidPct = total > 0 ? Math.round((paid / total) * 100) : 0;
-    const nextDue = getNextDueInfo(form.dueDay);
+    const nextDue = getNextDueInfo(form.dueDay, form.startDate, '', now);
     const timeline = getProjectedTimeline(form.startDate, total);
 
     return {
@@ -216,16 +255,18 @@ export default function EmiView({
       nextDue,
       timeline,
     };
-  }, [form]);
+  }, [form, now]);
 
   const openAdd = () => {
     setEditingId(null);
+    setTenureNote('');
     setForm({ ...EMPTY_EMI, startDate: todayISO() });
     setModalOpen(true);
   };
 
   const openEdit = (emi) => {
     setEditingId(emi.id);
+    setTenureNote('');
     setForm({
       name: emi.name || '',
       lender: emi.lender || '',
@@ -246,10 +287,12 @@ export default function EmiView({
   const closeModal = () => {
     setModalOpen(false);
     setEditingId(null);
+    setTenureNote('');
     setForm(EMPTY_EMI);
   };
 
   const handleTotalTenureChange = (val) => {
+    setTenureNote('');
     const total = Math.max(1, parseInt(val, 10) || 0);
     const paid = Math.min(total, Math.max(0, parseInt(form.paidTenure, 10) || 0));
     setForm({
@@ -262,7 +305,13 @@ export default function EmiView({
 
   const handlePaidTenureChange = (val) => {
     const paid = Math.max(0, parseInt(val, 10) || 0);
-    const total = Math.max(paid, parseInt(form.totalTenure, 10) || paid);
+    const currentTotal = Math.max(1, parseInt(form.totalTenure, 10) || 1);
+    if (paid > currentTotal) {
+      setTenureNote(`Total Tenure was adjusted to ${paid} months to match Paid Tenure.`);
+    } else {
+      setTenureNote('');
+    }
+    const total = Math.max(paid, currentTotal);
     setForm({
       ...form,
       totalTenure: String(total),
@@ -273,7 +322,13 @@ export default function EmiView({
 
   const handleRemainingTenureChange = (val) => {
     const remaining = Math.max(0, parseInt(val, 10) || 0);
-    const total = Math.max(remaining, parseInt(form.totalTenure, 10) || remaining);
+    const currentTotal = Math.max(1, parseInt(form.totalTenure, 10) || 1);
+    if (remaining > currentTotal) {
+      setTenureNote(`Total Tenure was adjusted to ${remaining} months to match Remaining Tenure.`);
+    } else {
+      setTenureNote('');
+    }
+    const total = Math.max(remaining, currentTotal);
     setForm({
       ...form,
       totalTenure: String(total),
@@ -333,7 +388,21 @@ export default function EmiView({
             </span>
           </div>
           <div className="kpi-foot">
-            <span className="pill">{activeEmis.length} Active Loans</span>
+            <span className="pill">{pluralize(activeEmis.length, 'Active Loan')}</span>
+            {kpis.emiToIncomePct !== null && (
+              <span
+                className={`kpi-pill ${
+                  kpis.emiToIncomePct > 45
+                    ? 'down'
+                    : kpis.emiToIncomePct > 30
+                    ? 'warn'
+                    : 'up'
+                }`}
+                title="Monthly EMI Commitment as a percentage of Monthly Income"
+              >
+                {kpis.emiToIncomePct}% of income
+              </span>
+            )}
           </div>
         </div>
 
@@ -371,12 +440,21 @@ export default function EmiView({
             <Calendar size={17} className="text-amber" />
           </div>
           <div className="kpi-value">
-            {kpis.nextEmi ? formatCurrency(kpis.nextEmi.monthlyEmi, currency) : formatCurrency(0, currency)}
+            {kpis.nextEmi
+              ? formatCurrency(kpis.nextEmi.monthlyEmi, currency)
+              : formatCurrency(0, currency)}
           </div>
           <div className="kpi-foot">
             {kpis.nextEmi ? (
               <>
-                <span className="kpi-pill warn">{getNextDueInfo(kpis.nextEmi.dueDay).badge}</span>
+                <span className="kpi-pill warn">
+                  {getNextDueInfo(
+                    kpis.nextEmi.dueDay,
+                    kpis.nextEmi.startDate,
+                    kpis.nextEmi.lastPaidMonth,
+                    now
+                  ).badge}
+                </span>
                 <span className="muted" style={{ fontSize: '0.76rem' }}>
                   {kpis.nextEmi.name}
                 </span>
@@ -387,6 +465,21 @@ export default function EmiView({
           </div>
         </div>
       </section>
+
+      {kpis.overdueList.length > 0 && (
+        <div className="alert alert-error budget-alert-banner" role="alert">
+          <AlertTriangle size={18} style={{ flexShrink: 0 }} />
+          <div>
+            <strong>Overdue Installments:</strong>{' '}
+            {kpis.overdueList
+              .map(
+                (o) =>
+                  `${o.name} (${formatCurrency(o.monthlyEmi, currency)} · ${o.overdueDays}d overdue)`
+              )
+              .join(' · ')}
+          </div>
+        </div>
+      )}
 
       <div className="toolbar">
         <div className="segmented-control" role="tablist" aria-label="Filter EMIs">
@@ -465,10 +558,13 @@ export default function EmiView({
               const paidMonths = emi.paidTenure || 0;
               const totalMonths = emi.totalTenure || paidMonths + emi.remainingTenure || 1;
               const paidPct = Math.min(100, Math.round((paidMonths / totalMonths) * 100));
-              const dueInfo = getNextDueInfo(emi.dueDay);
+              const dueInfo = getNextDueInfo(emi.dueDay, emi.startDate, emi.lastPaidMonth, now);
 
               return (
-                <article key={emi.id} className={`panel emi-row-card ${isCompleted ? 'is-completed' : ''}`}>
+                <article
+                  key={emi.id}
+                  className={`panel emi-row-card ${isCompleted ? 'is-completed' : ''}`}
+                >
                   <div className="emi-row-top">
                     <div className="emi-row-identity">
                       <div className="emi-lender-badge">
@@ -490,6 +586,10 @@ export default function EmiView({
                         <span className="status-badge done">Completed</span>
                       ) : paidThisMonth ? (
                         <span className="status-badge done">Paid this month</span>
+                      ) : overdueById.has(emi.id) ? (
+                        <span className="status-badge urgent">
+                          Overdue {overdueById.get(emi.id)}d
+                        </span>
                       ) : (
                         <span className={`status-badge ${dueInfo.diffDays <= 5 ? 'pending' : 'done'}`}>
                           Due {dueInfo.label} · {dueInfo.badge}
@@ -500,6 +600,7 @@ export default function EmiView({
                         className="btn-icon"
                         onClick={() => openEdit(emi)}
                         title="Edit EMI"
+                        aria-label={`Edit ${emi.name}`}
                         disabled={busy}
                       >
                         <Pencil size={15} />
@@ -509,6 +610,7 @@ export default function EmiView({
                         className="btn-icon danger"
                         onClick={() => onDeleteEmi(emi.id)}
                         title="Delete EMI"
+                        aria-label={`Delete ${emi.name}`}
                         disabled={busy}
                       >
                         <Trash2 size={15} />
@@ -538,31 +640,64 @@ export default function EmiView({
                         <span>
                           {paidMonths} of {totalMonths} months paid ({paidPct}%)
                         </span>
-                        {emi.startDate && <span className="muted">Since {emi.startDate}</span>}
+                        <span className="muted">
+                          {isCompleted
+                            ? 'Finished'
+                            : `Est. ${getProjectedCompletionDate(emi.remainingTenure, now)}`}
+                        </span>
                       </div>
                       <div className="progress-track">
                         <div className="progress-fill" style={{ width: `${paidPct}%` }} />
                       </div>
                     </div>
 
-                    {!isCompleted && (
-                      <div className="emi-row-cta">
+                    <div className="emi-row-cta">
+                      <div className="emi-cta-group">
                         <button
                           type="button"
-                          className="btn-primary btn-sm"
-                          disabled={busy}
-                          onClick={() =>
-                            onMarkEmiPaid(emi.id, {
-                              paymentDate: todayISO(),
-                              paymentMode: 'Bank Transfer',
-                            })
-                          }
+                          className="btn-secondary btn-sm"
+                          onClick={() => setDetailEmiId(emi.id)}
+                          title="Amortization schedule, foreclosure & interest savings calculator"
                         >
-                          <CheckCircle2 size={14} />
-                          Pay Now
+                          <BarChart3 size={14} />
+                          Schedule
                         </button>
+                        {!isCompleted &&
+                          (paidThisMonth ? (
+                            <>
+                              <button type="button" className="btn-secondary btn-sm" disabled>
+                                <CheckCircle2 size={14} className="text-emerald" />
+                                Paid
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-ghost btn-sm"
+                                disabled={busy}
+                                onClick={() => onRequestAdvancePay(emi)}
+                                title="Record an explicit extra/advance installment"
+                              >
+                                <FastForward size={13} />
+                                Advance Pay
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-primary btn-sm"
+                              disabled={busy}
+                              onClick={() =>
+                                onMarkEmiPaid(emi.id, {
+                                  paymentDate: todayISO(),
+                                  paymentMode: 'Bank Transfer',
+                                })
+                              }
+                            >
+                              <CheckCircle2 size={14} />
+                              Pay Now
+                            </button>
+                          ))}
                       </div>
-                    )}
+                    </div>
                   </div>
                 </article>
               );
@@ -626,286 +761,299 @@ export default function EmiView({
             </div>
             <p className="muted">
               {kpis.unpaidCount > 0
-                ? `${kpis.unpaidCount} unpaid EMI(s) remaining this month`
-                : 'All active EMIs paid for this month'}
+                ? `${pluralize(kpis.unpaidCount, 'unpaid EMI')} due this month`
+                : 'No unpaid EMIs due this month'}
             </p>
           </section>
         </aside>
       </div>
 
-      {modalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="emi-modal-title">
-          <div className="modal-card modal-card-wide">
-            <div className="modal-header">
-              <div className="modal-title-group">
-                <div className="modal-icon-badge amber">
-                  <CreditCard size={20} />
-                </div>
-                <div>
-                  <h2 id="emi-modal-title">{editingId ? 'Edit EMI' : 'Add New EMI'}</h2>
-                  <p className="muted" style={{ fontSize: '0.82rem' }}>
-                    Track, analyze, and automate your loan installments and repayment schedule
-                  </p>
-                </div>
+      <Modal
+        isOpen={modalOpen}
+        onClose={closeModal}
+        labelledBy="emi-modal-title"
+        size="wide"
+        busy={busy}
+      >
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <div className="modal-icon-badge amber">
+              <CreditCard size={20} />
+            </div>
+            <div>
+              <h2 id="emi-modal-title">{editingId ? 'Edit EMI' : 'Add New EMI'}</h2>
+              <p className="muted" style={{ fontSize: '0.82rem' }}>
+                Track, analyze, and automate your loan installments and repayment schedule
+              </p>
+            </div>
+          </div>
+          <button type="button" className="btn-icon" onClick={closeModal} aria-label="Close">
+            <X size={18} />
+          </button>
+        </div>
+
+        <form className="emi-modal-form" onSubmit={handleSubmit}>
+          <div className="emi-modal-split">
+            <div className="emi-form-col">
+              <div className="form-section-title">LOAN INFORMATION</div>
+              <div className="emi-grid-2">
+                <label>
+                  <span>Name *</span>
+                  <div className="field-box">
+                    <Tag size={15} className="field-icon" />
+                    <input
+                      type="text"
+                      required
+                      placeholder="Car Loan EMI"
+                      value={form.name}
+                      onChange={(e) => setForm({ ...form, name: e.target.value })}
+                    />
+                  </div>
+                </label>
+
+                <label>
+                  <span>Lender</span>
+                  <div className="field-box">
+                    <Building2 size={15} className="field-icon" />
+                    <input
+                      type="text"
+                      placeholder="HDFC Bank"
+                      value={form.lender}
+                      onChange={(e) => setForm({ ...form, lender: e.target.value })}
+                    />
+                  </div>
+                </label>
+
+                <label>
+                  <span>Category</span>
+                  <select
+                    value={form.category}
+                    onChange={(e) => setForm({ ...form, category: e.target.value })}
+                  >
+                    {DEBT_TYPES.map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label>
+                  <span>Total Loan Amount</span>
+                  <div className="field-box">
+                    <span className="field-prefix">{currencySymbol}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder="500000"
+                      value={form.totalLoanAmount}
+                      onChange={(e) => setForm({ ...form, totalLoanAmount: e.target.value })}
+                    />
+                  </div>
+                  <small className="field-hint">Original principal amount</small>
+                </label>
               </div>
-              <button type="button" className="btn-icon" onClick={closeModal} aria-label="Close">
-                <X size={18} />
-              </button>
+
+              <div className="form-section-title">REPAYMENT &amp; INTEREST</div>
+              <div className="emi-grid-2">
+                <label>
+                  <span>Monthly EMI *</span>
+                  <div className="field-box">
+                    <span className="field-prefix">{currencySymbol}</span>
+                    <input
+                      type="number"
+                      required
+                      min="1"
+                      step="0.01"
+                      placeholder="12500"
+                      value={form.monthlyEmi}
+                      onChange={(e) => setForm({ ...form, monthlyEmi: e.target.value })}
+                    />
+                    <span className="field-suffix">Month</span>
+                  </div>
+                </label>
+
+                <label>
+                  <span>Interest Rate (%)</span>
+                  <div className="field-box">
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.1"
+                      placeholder="8.5"
+                      value={form.interestRate}
+                      onChange={(e) => setForm({ ...form, interestRate: e.target.value })}
+                    />
+                    <span className="field-suffix">%</span>
+                  </div>
+                </label>
+              </div>
+
+              <div className="form-section-title">TENURE &amp; SCHEDULE</div>
+              <div className="emi-grid-3">
+                <label>
+                  <span>Total Tenure</span>
+                  <div className="field-box">
+                    <input
+                      type="number"
+                      min="1"
+                      value={form.totalTenure}
+                      onChange={(e) => handleTotalTenureChange(e.target.value)}
+                    />
+                    <span className="field-suffix">mo</span>
+                  </div>
+                </label>
+
+                <label>
+                  <span>Paid Tenure</span>
+                  <div className="field-box">
+                    <input
+                      type="number"
+                      min="0"
+                      value={form.paidTenure}
+                      onChange={(e) => handlePaidTenureChange(e.target.value)}
+                    />
+                    <span className="field-suffix">mo</span>
+                  </div>
+                </label>
+
+                <label>
+                  <span>Remaining Tenure *</span>
+                  <div className="field-box">
+                    <input
+                      type="number"
+                      required
+                      min="0"
+                      value={form.remainingTenure}
+                      onChange={(e) => handleRemainingTenureChange(e.target.value)}
+                    />
+                    <span className="field-suffix">mo</span>
+                  </div>
+                </label>
+              </div>
+              {tenureNote && (
+                <small className="field-hint text-amber" style={{ marginTop: '0.35rem' }}>
+                  {tenureNote}
+                </small>
+              )}
+
+              <div className="emi-grid-2" style={{ marginTop: '0.75rem' }}>
+                <label>
+                  <span>EMI Start Date</span>
+                  <DatePicker
+                    value={form.startDate}
+                    onChange={(val) => setForm({ ...form, startDate: val })}
+                    ariaLabel="EMI Start Date"
+                  />
+                </label>
+
+                <label>
+                  <span>Due Day of Month *</span>
+                  <select
+                    value={form.dueDay}
+                    onChange={(e) => setForm({ ...form, dueDay: e.target.value })}
+                  >
+                    {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                      <option key={d} value={d}>
+                        {ordinalDay(d)}
+                      </option>
+                    ))}
+                  </select>
+                  <small className="field-hint">
+                    Due every {ordinalDay(form.dueDay)} of the month
+                  </small>
+                </label>
+              </div>
+
+              <label className="switch-row">
+                <input
+                  type="checkbox"
+                  checked={form.reminderEnabled}
+                  onChange={(e) => setForm({ ...form, reminderEnabled: e.target.checked })}
+                />
+                <span className="switch-track" aria-hidden="true" />
+                <span className="switch-label">Enable auto-pay reminder notification</span>
+              </label>
             </div>
 
-            <form className="emi-modal-form" onSubmit={handleSubmit}>
-              <div className="emi-modal-split">
-                <div className="emi-form-col">
-                  <div className="form-section-title">LOAN INFORMATION</div>
-                  <div className="emi-grid-2">
-                    <label>
-                      <span>Name *</span>
-                      <div className="field-box">
-                        <Tag size={15} className="field-icon" />
-                        <input
-                          type="text"
-                          required
-                          placeholder="Car Loan EMI"
-                          value={form.name}
-                          onChange={(e) => setForm({ ...form, name: e.target.value })}
-                        />
-                      </div>
-                    </label>
+            <aside className="emi-preview-col">
+              <div className="form-section-title">EMI PREVIEW</div>
 
-                    <label>
-                      <span>Lender</span>
-                      <div className="field-box">
-                        <Building2 size={15} className="field-icon" />
-                        <input
-                          type="text"
-                          placeholder="HDFC Bank"
-                          value={form.lender}
-                          onChange={(e) => setForm({ ...form, lender: e.target.value })}
-                        />
-                      </div>
-                    </label>
+              <div className="emi-preview-hero">
+                <div className="preview-title-line">
+                  <Building2 size={15} className="text-indigo" />
+                  <span>
+                    {form.lender.trim() || 'Lender'} · {form.name.trim() || 'New EMI'}
+                  </span>
+                </div>
+                <div className="preview-amount">
+                  {formatCurrency(preview.monthly, currency)}{' '}
+                  <span className="preview-per">/ mo</span>
+                </div>
+                <div className="preview-due-row">
+                  <span className="muted">Next Due: {preview.nextDue.label}</span>
+                  <span className="status-badge pending">{preview.nextDue.badge}</span>
+                </div>
+              </div>
 
-                    <label>
-                      <span>Category</span>
-                      <select
-                        value={form.category}
-                        onChange={(e) => setForm({ ...form, category: e.target.value })}
-                      >
-                        {DEBT_TYPES.map((t) => (
-                          <option key={t} value={t}>
-                            {t}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <label>
-                      <span>Total Loan Amount</span>
-                      <div className="field-box">
-                        <span className="field-prefix">{currencySymbol}</span>
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.01"
-                          placeholder="500000"
-                          value={form.totalLoanAmount}
-                          onChange={(e) => setForm({ ...form, totalLoanAmount: e.target.value })}
-                        />
-                      </div>
-                      <small className="field-hint">Original principal amount</small>
-                    </label>
-                  </div>
-
-                  <div className="form-section-title">REPAYMENT &amp; INTEREST</div>
-                  <div className="emi-grid-2">
-                    <label>
-                      <span>Monthly EMI *</span>
-                      <div className="field-box">
-                        <span className="field-prefix">{currencySymbol}</span>
-                        <input
-                          type="number"
-                          required
-                          min="1"
-                          step="0.01"
-                          placeholder="12500"
-                          value={form.monthlyEmi}
-                          onChange={(e) => setForm({ ...form, monthlyEmi: e.target.value })}
-                        />
-                        <span className="field-suffix">Month</span>
-                      </div>
-                    </label>
-
-                    <label>
-                      <span>Interest Rate (%)</span>
-                      <div className="field-box">
-                        <input
-                          type="number"
-                          min="0"
-                          step="0.1"
-                          placeholder="8.5"
-                          value={form.interestRate}
-                          onChange={(e) => setForm({ ...form, interestRate: e.target.value })}
-                        />
-                        <span className="field-suffix">%</span>
-                      </div>
-                    </label>
-                  </div>
-
-                  <div className="form-section-title">TENURE &amp; SCHEDULE</div>
-                  <div className="emi-grid-3">
-                    <label>
-                      <span>Total Tenure</span>
-                      <div className="field-box">
-                        <input
-                          type="number"
-                          min="1"
-                          value={form.totalTenure}
-                          onChange={(e) => handleTotalTenureChange(e.target.value)}
-                        />
-                        <span className="field-suffix">mo</span>
-                      </div>
-                    </label>
-
-                    <label>
-                      <span>Paid Tenure</span>
-                      <div className="field-box">
-                        <input
-                          type="number"
-                          min="0"
-                          value={form.paidTenure}
-                          onChange={(e) => handlePaidTenureChange(e.target.value)}
-                        />
-                        <span className="field-suffix">mo</span>
-                      </div>
-                    </label>
-
-                    <label>
-                      <span>Remaining Tenure *</span>
-                      <div className="field-box">
-                        <input
-                          type="number"
-                          required
-                          min="0"
-                          value={form.remainingTenure}
-                          onChange={(e) => handleRemainingTenureChange(e.target.value)}
-                        />
-                        <span className="field-suffix">mo</span>
-                      </div>
-                    </label>
-                  </div>
-
-                  <div className="emi-grid-2" style={{ marginTop: '0.75rem' }}>
-                    <label>
-                      <span>EMI Start Date</span>
-                      <DatePicker
-                        value={form.startDate}
-                        onChange={(val) => setForm({ ...form, startDate: val })}
-                        ariaLabel="EMI Start Date"
-                      />
-                    </label>
-
-                    <label>
-                      <span>Due Day of Month *</span>
-                      <select
-                        value={form.dueDay}
-                        onChange={(e) => setForm({ ...form, dueDay: e.target.value })}
-                      >
-                        {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
-                          <option key={d} value={d}>
-                            {ordinalDay(d)}
-                          </option>
-                        ))}
-                      </select>
-                      <small className="field-hint">
-                        Due every {ordinalDay(form.dueDay)} of the month
-                      </small>
-                    </label>
-                  </div>
-
-                  <label className="switch-row">
-                    <input
-                      type="checkbox"
-                      checked={form.reminderEnabled}
-                      onChange={(e) => setForm({ ...form, reminderEnabled: e.target.checked })}
-                    />
-                    <span className="switch-track" aria-hidden="true" />
-                    <span className="switch-label">Enable auto-pay reminder notification</span>
-                  </label>
+              <div className="emi-preview-card">
+                <div className="preview-card-title">Loan Breakdown</div>
+                <div className="muted" style={{ fontSize: '0.8rem', marginBottom: '0.45rem' }}>
+                  {preview.paid} of {preview.total} Months Paid ({preview.paidPct}%)
+                </div>
+                <div className="progress-track" style={{ marginBottom: '0.85rem' }}>
+                  <div className="progress-fill" style={{ width: `${preview.paidPct}%` }} />
                 </div>
 
-                <aside className="emi-preview-col">
-                  <div className="form-section-title">EMI PREVIEW</div>
+                <div className="preview-kv">
+                  <span className="muted">Total Loan:</span>
+                  <strong>{formatCurrency(preview.totalLoan, currency)}</strong>
+                </div>
+                <div className="preview-kv">
+                  <span className="muted">Remaining:</span>
+                  <strong>{formatCurrency(preview.remainingAmt, currency)}</strong>
+                </div>
+                <div className="preview-kv">
+                  <span className="muted">Interest:</span>
+                  <strong>{Number(form.interestRate) || 0}%</strong>
+                </div>
 
-                  <div className="emi-preview-hero">
-                    <div className="preview-title-line">
-                      <Building2 size={15} className="text-indigo" />
-                      <span>
-                        {form.lender.trim() || 'Lender'} · {form.name.trim() || 'New EMI'}
-                      </span>
+                <div className="preview-timeline">
+                  <CalendarClock size={18} className="text-indigo" />
+                  <div>
+                    <div className="muted" style={{ fontSize: '0.74rem' }}>
+                      Projected Repayment Timeline:
                     </div>
-                    <div className="preview-amount">
-                      {formatCurrency(preview.monthly, currency)}{' '}
-                      <span className="preview-per">/ mo</span>
-                    </div>
-                    <div className="preview-due-row">
-                      <span className="muted">Next Due: {preview.nextDue.label}</span>
-                      <span className="status-badge pending">{preview.nextDue.badge}</span>
+                    <div className="strong" style={{ fontSize: '0.83rem' }}>
+                      {preview.timeline}
                     </div>
                   </div>
-
-                  <div className="emi-preview-card">
-                    <div className="preview-card-title">Loan Breakdown</div>
-                    <div className="muted" style={{ fontSize: '0.8rem', marginBottom: '0.45rem' }}>
-                      {preview.paid} of {preview.total} Months Paid ({preview.paidPct}%)
-                    </div>
-                    <div className="progress-track" style={{ marginBottom: '0.85rem' }}>
-                      <div
-                        className="progress-fill"
-                        style={{ width: `${preview.paidPct}%` }}
-                      />
-                    </div>
-
-                    <div className="preview-kv">
-                      <span className="muted">Total Loan:</span>
-                      <strong>{formatCurrency(preview.totalLoan, currency)}</strong>
-                    </div>
-                    <div className="preview-kv">
-                      <span className="muted">Remaining:</span>
-                      <strong>{formatCurrency(preview.remainingAmt, currency)}</strong>
-                    </div>
-                    <div className="preview-kv">
-                      <span className="muted">Interest:</span>
-                      <strong>{Number(form.interestRate) || 0}%</strong>
-                    </div>
-
-                    <div className="preview-timeline">
-                      <CalendarClock size={18} className="text-indigo" />
-                      <div>
-                        <div className="muted" style={{ fontSize: '0.74rem' }}>
-                          Projected Repayment Timeline:
-                        </div>
-                        <div className="strong" style={{ fontSize: '0.83rem' }}>
-                          {preview.timeline}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                </aside>
+                </div>
               </div>
-
-              <div className="emi-modal-footer">
-                <button type="button" className="btn-secondary" onClick={closeModal}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  <CalendarClock size={16} />
-                  {editingId ? 'Save EMI' : 'Add EMI & Set Reminders'}
-                </button>
-              </div>
-            </form>
+            </aside>
           </div>
-        </div>
-      )}
+
+          <div className="emi-modal-footer">
+            <button type="button" className="btn-secondary" onClick={closeModal}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary" disabled={busy}>
+              <CalendarClock size={16} />
+              {editingId ? 'Save EMI' : 'Add EMI & Set Reminders'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <EmiDetailModal
+        emi={detailEmi}
+        transactions={transactions}
+        currency={currency}
+        busy={busy}
+        onClose={() => setDetailEmiId(null)}
+        onPrepayEmi={onPrepayEmi}
+      />
     </div>
   );
 }

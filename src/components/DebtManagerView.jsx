@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Landmark,
   Pencil,
@@ -13,7 +14,8 @@ import {
 } from 'lucide-react';
 import { BreakdownDoughnutChart } from './Charts';
 import DatePicker from './DatePicker';
-import { DEBT_TYPES, PAYMENT_MODES, formatCurrency, todayISO } from '../utils/format';
+import Modal from './Modal';
+import { DEBT_TYPES, PAYMENT_MODES, formatCurrency, pluralize, todayISO } from '../utils/format';
 
 const EMPTY_DEBT = {
   name: '',
@@ -26,7 +28,7 @@ const EMPTY_DEBT = {
   dueDateNotes: '',
 };
 
-function simulatePayoff(debts, strategy) {
+export function simulatePayoff(debts, strategy) {
   const active = debts
     .filter((d) => d.outstandingBalance > 0)
     .map((d) => ({
@@ -46,7 +48,6 @@ function simulatePayoff(debts, strategy) {
 
   while (active.some((d) => d.balance > 0.01) && months < maxMonths) {
     months += 1;
-    // Order by strategy
     active.sort((a, b) => {
       if (a.balance <= 0 && b.balance > 0) return 1;
       if (b.balance <= 0 && a.balance > 0) return -1;
@@ -77,9 +78,9 @@ function formatCountdown(months) {
   if (months <= 0) return 'Debt-Free!';
   const yrs = Math.floor(months / 12);
   const mos = months % 12;
-  if (yrs === 0) return `${mos} Month${mos === 1 ? '' : 's'} left`;
-  if (mos === 0) return `${yrs} Year${yrs === 1 ? '' : 's'} left`;
-  return `${yrs} Year${yrs === 1 ? '' : 's'}, ${mos} Month${mos === 1 ? '' : 's'} left`;
+  if (yrs === 0) return `${pluralize(mos, 'Month')} left`;
+  if (mos === 0) return `${pluralize(yrs, 'Year')} left`;
+  return `${pluralize(yrs, 'Year')}, ${pluralize(mos, 'Month')} left`;
 }
 
 function formatFutureMonth(months) {
@@ -103,6 +104,7 @@ export default function DebtManagerView({
   const [debtModalOpen, setDebtModalOpen] = useState(false);
 
   const [strategy, setStrategy] = useState('AVALANCHE'); // AVALANCHE | SNOWBALL
+  const [statusFilter, setStatusFilter] = useState('ACTIVE'); // ACTIVE | PAID_OFF | ALL
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
 
@@ -111,10 +113,15 @@ export default function DebtManagerView({
   const [payDate, setPayDate] = useState(todayISO());
   const [payMode, setPayMode] = useState('Bank Transfer');
 
+  const activeDebtsCount = debts.filter((d) => d.outstandingBalance > 0).length;
+  const paidOffDebtsCount = debts.length - activeDebtsCount;
+
   const sortedDebts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return [...debts]
       .filter((d) => {
+        if (statusFilter === 'ACTIVE' && d.outstandingBalance <= 0) return false;
+        if (statusFilter === 'PAID_OFF' && d.outstandingBalance > 0) return false;
         if (typeFilter !== 'ALL' && d.type !== typeFilter) return false;
         if (q) {
           const hay = `${d.name} ${d.lender} ${d.type}`.toLowerCase();
@@ -135,7 +142,7 @@ export default function DebtManagerView({
         }
         return b.interestRate - a.interestRate;
       });
-  }, [debts, strategy, search, typeFilter]);
+  }, [debts, strategy, statusFilter, search, typeFilter]);
 
   const totals = useMemo(() => {
     const original = debts.reduce((s, d) => s + d.originalAmount, 0);
@@ -145,7 +152,9 @@ export default function DebtManagerView({
       .filter((d) => d.outstandingBalance > 0)
       .reduce((s, d) => s + d.minMonthlyPayment, 0);
     const paidOffPct =
-      original > 0 ? Math.round(((original - outstanding) / original) * 1000) / 10 : 0;
+      original > 0
+        ? Math.min(100, Math.max(0, Math.round(((original - outstanding) / original) * 1000) / 10))
+        : 0;
     return { original, outstanding, paidOffAmt, minMonthly, paidOffPct };
   }, [debts]);
 
@@ -167,8 +176,6 @@ export default function DebtManagerView({
     const total = entries.reduce((s, [, v]) => s + v, 0);
     return { entries, total };
   }, [debts]);
-
-  const activeDebtsCount = debts.filter((d) => d.outstandingBalance > 0).length;
 
   const openAdd = () => {
     setEditingId(null);
@@ -251,7 +258,6 @@ export default function DebtManagerView({
     setPayAmount('');
   };
 
-  // Timeline SVG path
   const timelineChart = useMemo(() => {
     const pts = simulation.active.timeline;
     const maxTotal = Math.max(1, pts[0]?.total || 1);
@@ -281,6 +287,18 @@ export default function DebtManagerView({
   const ringRadius = 22;
   const ringCirc = 2 * Math.PI * ringRadius;
   const ringDash = (Math.min(100, totals.paidOffPct) / 100) * ringCirc;
+
+  const listHeading =
+    statusFilter === 'ACTIVE'
+      ? `Payoff Order & Active Debts (${sortedDebts.length})`
+      : statusFilter === 'PAID_OFF'
+      ? `Paid-Off Debts (${sortedDebts.length})`
+      : `All Debts (${sortedDebts.length})`;
+
+  const balanceExceedsOriginal =
+    form.originalAmount !== '' &&
+    form.outstandingBalance !== '' &&
+    Number(form.outstandingBalance) > Number(form.originalAmount);
 
   return (
     <div className="view-stack">
@@ -327,7 +345,9 @@ export default function DebtManagerView({
           </div>
           <div className="kpi-value">{formatCurrency(totals.outstanding, currency)}</div>
           <div className="kpi-foot kpi-foot-split">
-            <span className="muted">{activeDebtsCount} active liabilities</span>
+            <span className="muted">
+              {pluralize(activeDebtsCount, 'active liability', 'active liabilities')}
+            </span>
             <svg width="64" height="22" viewBox="0 0 64 22" aria-hidden="true">
               <polyline
                 fill="none"
@@ -429,31 +449,65 @@ export default function DebtManagerView({
 
       <div className="debt-main-layout">
         <section className="panel">
-          <div className="panel-header">
+          <div className="panel-header" style={{ flexWrap: 'wrap' }}>
             <div>
-              <h3>Payoff Order &amp; Active Debts ({sortedDebts.length})</h3>
+              <h3>{listHeading}</h3>
             </div>
-            <select
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              aria-label="Filter by debt type"
-            >
-              <option value="ALL">All Types</option>
-              {DEBT_TYPES.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
+            <div className="toolbar-filters">
+              <div className="segmented-control" role="tablist" aria-label="Filter debts by status">
+                {[
+                  { id: 'ACTIVE', label: `Active (${activeDebtsCount})` },
+                  { id: 'PAID_OFF', label: `Paid Off (${paidOffDebtsCount})` },
+                  { id: 'ALL', label: `All (${debts.length})` },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className={statusFilter === tab.id ? 'active' : ''}
+                    onClick={() => setStatusFilter(tab.id)}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <select
+                value={typeFilter}
+                onChange={(e) => setTypeFilter(e.target.value)}
+                aria-label="Filter by debt type"
+              >
+                <option value="ALL">All Types</option>
+                {DEBT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {sortedDebts.length === 0 ? (
             <div className="empty-state">
               <Landmark size={28} className="muted" />
-              <p>No debts tracked yet.</p>
-              <button type="button" className="btn-secondary" onClick={openAdd}>
-                <Plus size={16} /> Add your first debt
-              </button>
+              <p>
+                {statusFilter === 'ACTIVE' && paidOffDebtsCount > 0
+                  ? 'All tracked debts are paid off!'
+                  : statusFilter === 'PAID_OFF'
+                  ? 'No paid-off debts yet.'
+                  : 'No debts tracked yet.'}
+              </p>
+              {statusFilter === 'ACTIVE' && paidOffDebtsCount > 0 ? (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setStatusFilter('PAID_OFF')}
+                >
+                  View Paid-Off Debts ({paidOffDebtsCount})
+                </button>
+              ) : (
+                <button type="button" className="btn-secondary" onClick={openAdd}>
+                  <Plus size={16} /> Add your first debt
+                </button>
+              )}
             </div>
           ) : (
             <div className="debt-priority-list">
@@ -510,6 +564,7 @@ export default function DebtManagerView({
                           className="btn-icon"
                           onClick={() => openEdit(debt)}
                           title="Edit debt"
+                          aria-label={`Edit ${debt.name}`}
                           disabled={busy}
                         >
                           <Pencil size={14} />
@@ -519,6 +574,7 @@ export default function DebtManagerView({
                           className="btn-icon danger"
                           onClick={() => onDeleteDebt(debt.id)}
                           title="Delete debt"
+                          aria-label={`Delete ${debt.name}`}
                           disabled={busy}
                         >
                           <Trash2 size={14} />
@@ -546,7 +602,11 @@ export default function DebtManagerView({
 
                       <div className="emi-row-progress">
                         <div className="emi-row-progress-label">
-                          <span>{paidOffPct}% Paid Off</span>
+                          <span>
+                            {debt.outstandingBalance > debt.originalAmount
+                              ? 'Accrued above original'
+                              : `${paidOffPct}% Paid Off`}
+                          </span>
                           {debt.dueDateNotes && <span className="muted">{debt.dueDateNotes}</span>}
                         </div>
                         <div className="progress-track">
@@ -663,133 +723,150 @@ export default function DebtManagerView({
         </aside>
       </div>
 
-      {debtModalOpen && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="debt-modal-title">
-          <div className="modal-card">
-            <div className="modal-header">
-              <div className="modal-title-group">
-                <Landmark size={20} className="text-indigo" />
-                <h2 id="debt-modal-title">{editingId ? 'Edit Debt' : 'Add New Debt'}</h2>
-              </div>
-              <button type="button" className="btn-icon" onClick={closeDebtModal} aria-label="Close">
-                <X size={18} />
-              </button>
-            </div>
-
-            <form className="modal-body" onSubmit={handleDebtSubmit}>
-              <div className="form-grid">
-                <label>
-                  <span>Debt Name *</span>
-                  <input
-                    type="text"
-                    required
-                    placeholder="e.g., HDFC Credit Card, Home Loan"
-                    value={form.name}
-                    onChange={(e) => setForm({ ...form, name: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Lender</span>
-                  <input
-                    type="text"
-                    placeholder="e.g., HDFC, SBI, Friend"
-                    value={form.lender}
-                    onChange={(e) => setForm({ ...form, lender: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Debt Type</span>
-                  <select
-                    value={form.type}
-                    onChange={(e) => setForm({ ...form, type: e.target.value })}
-                  >
-                    {DEBT_TYPES.map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label>
-                  <span>Total Original Amount *</span>
-                  <input
-                    type="number"
-                    required
-                    min="0"
-                    step="0.01"
-                    placeholder="e.g., 100000"
-                    value={form.originalAmount}
-                    onChange={(e) => setForm({ ...form, originalAmount: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Current Outstanding Balance *</span>
-                  <input
-                    type="number"
-                    required
-                    min="0"
-                    step="0.01"
-                    placeholder="e.g., 65000"
-                    value={form.outstandingBalance}
-                    onChange={(e) => setForm({ ...form, outstandingBalance: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Interest Rate (APR %)</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.1"
-                    placeholder="e.g., 14.5"
-                    value={form.interestRate}
-                    onChange={(e) => setForm({ ...form, interestRate: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Minimum Monthly Payment</span>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder="e.g., 3500"
-                    value={form.minMonthlyPayment}
-                    onChange={(e) => setForm({ ...form, minMonthlyPayment: e.target.value })}
-                  />
-                </label>
-
-                <label>
-                  <span>Due Date / Notes</span>
-                  <input
-                    type="text"
-                    placeholder="e.g., Due 12th monthly"
-                    value={form.dueDateNotes}
-                    onChange={(e) => setForm({ ...form, dueDateNotes: e.target.value })}
-                  />
-                </label>
-              </div>
-
-              <div className="form-actions">
-                <button type="button" className="btn-secondary" onClick={closeDebtModal}>
-                  Cancel
-                </button>
-                <button type="submit" className="btn-primary" disabled={busy}>
-                  {editingId ? 'Save Debt' : 'Add Debt'}
-                </button>
-              </div>
-            </form>
+      <Modal
+        isOpen={debtModalOpen}
+        onClose={closeDebtModal}
+        labelledBy="debt-modal-title"
+        busy={busy}
+      >
+        <div className="modal-header">
+          <div className="modal-title-group">
+            <Landmark size={20} className="text-indigo" />
+            <h2 id="debt-modal-title">{editingId ? 'Edit Debt' : 'Add New Debt'}</h2>
           </div>
+          <button type="button" className="btn-icon" onClick={closeDebtModal} aria-label="Close">
+            <X size={18} />
+          </button>
         </div>
-      )}
 
-      {payTarget && (
-        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="log-pay-title">
-          <div className="modal-card modal-card-sm">
+        <form className="modal-body" onSubmit={handleDebtSubmit}>
+          <div className="form-grid">
+            <label>
+              <span>Debt Name *</span>
+              <input
+                type="text"
+                required
+                placeholder="e.g., HDFC Credit Card, Home Loan"
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Lender</span>
+              <input
+                type="text"
+                placeholder="e.g., HDFC, SBI, Friend"
+                value={form.lender}
+                onChange={(e) => setForm({ ...form, lender: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Debt Type</span>
+              <select
+                value={form.type}
+                onChange={(e) => setForm({ ...form, type: e.target.value })}
+              >
+                {DEBT_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label>
+              <span>Total Original Amount *</span>
+              <input
+                type="number"
+                required
+                min="0"
+                step="0.01"
+                placeholder="e.g., 100000"
+                value={form.originalAmount}
+                onChange={(e) => setForm({ ...form, originalAmount: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Current Outstanding Balance *</span>
+              <input
+                type="number"
+                required
+                min="0"
+                step="0.01"
+                placeholder="e.g., 65000"
+                value={form.outstandingBalance}
+                onChange={(e) => setForm({ ...form, outstandingBalance: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Interest Rate (APR %)</span>
+              <input
+                type="number"
+                min="0"
+                step="0.1"
+                placeholder="e.g., 14.5"
+                value={form.interestRate}
+                onChange={(e) => setForm({ ...form, interestRate: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Minimum Monthly Payment</span>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                placeholder="e.g., 3500"
+                value={form.minMonthlyPayment}
+                onChange={(e) => setForm({ ...form, minMonthlyPayment: e.target.value })}
+              />
+            </label>
+
+            <label>
+              <span>Due Date / Notes</span>
+              <input
+                type="text"
+                placeholder="e.g., Due 12th monthly"
+                value={form.dueDateNotes}
+                onChange={(e) => setForm({ ...form, dueDateNotes: e.target.value })}
+              />
+            </label>
+          </div>
+
+          {balanceExceedsOriginal && (
+            <div className="alert alert-warn" role="note">
+              <AlertTriangle size={15} style={{ flexShrink: 0 }} />
+              <span>
+                Outstanding balance exceeds original amount (e.g., accrued interest or fees). Your
+                exact entered balance will be saved.
+              </span>
+            </div>
+          )}
+
+          <div className="form-actions">
+            <button type="button" className="btn-secondary" onClick={closeDebtModal}>
+              Cancel
+            </button>
+            <button type="submit" className="btn-primary" disabled={busy}>
+              {editingId ? 'Save Debt' : 'Add Debt'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(payTarget)}
+        onClose={() => setPayTarget(null)}
+        labelledBy="log-pay-title"
+        size="sm"
+        busy={busy}
+      >
+        {payTarget && (
+          <>
             <div className="modal-header">
               <div className="modal-title-group">
                 <Wallet size={20} className="text-emerald" />
@@ -828,11 +905,7 @@ export default function DebtManagerView({
 
                 <label>
                   <span>Payment Date *</span>
-                  <DatePicker
-                    value={payDate}
-                    onChange={setPayDate}
-                    ariaLabel="Payment Date"
-                  />
+                  <DatePicker value={payDate} onChange={setPayDate} ariaLabel="Payment Date" />
                 </label>
 
                 <label>
@@ -860,9 +933,9 @@ export default function DebtManagerView({
                 </button>
               </div>
             </form>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Modal>
     </div>
   );
 }
